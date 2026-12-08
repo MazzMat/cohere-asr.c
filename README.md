@@ -49,12 +49,25 @@ dependency. The build targets 64-bit little-endian Linux and macOS.
   To cross-build for another NVIDIA GPU, specify e.g. `CUDA_ARCH=sm_90`.
 * ROCm defaults to `ROCM_PATH=/opt/rocm` and `GPU_ARCH=gfx1151` for the
   Radeon 8060S. Set `GPU_ARCH` to the target reported by `rocminfo`.
+  On gfx11 targets a wave matrix kernel handles compatible shapes. Other
+  targets and shapes use rocBLAS. Set `HIP_FLAGS=` to use rocBLAS for
+  all matrix-matrix products.
+* CUDA and ROCm record the single-token decoder step once and replay it
+  with the current token, position and audio length. If capture is unavailable
+  the decoder issues individual kernels. Set `COHERE_GRAPHS=0` to force this
+  path, for example when profiling.
 * The Metal executable embeds its shaders. Metal compiles them at load time.
   It requires 32-lane SIMD groups and SIMD group matrix operations.
 * Override `BLAS_CFLAGS` and `BLAS_LIBS` if pkg-config cannot find OpenBLAS.
   On macOS with Homebrew, set
   `PKG_CONFIG_PATH="$(brew --prefix openblas)/lib/pkgconfig"` in the build
-  environment. The CPU backend expands weights to FP32 at load time.
+  environment. Make enables OpenMP when the compiler supports it. Use
+  `make blas OMP_FLAGS=` for a build using only OpenBLAS threading.
+  With OpenMP, workers divide the output columns of each large projection
+  and run single-threaded BLAS calls. They also parallelize attention heads
+  and the larger elementwise operations. On AVX-512 with multiple workers,
+  decoder projections retain the original BF16 weights and widen them to
+  FP32 in registers. CPU matrix products accumulate in FP32.
 * Run `make clean` before changing architecture or compiler flags.
   It leaves checkpoints and fixtures in place.
 
@@ -86,7 +99,7 @@ ffmpeg -v error -i note.ogg -f s16le -ar 16000 -ac 1 - | \
 * Text is flushed as the decoder generates complete UTF-8 fragments.
   Diagnostics and performance counters go to stderr. `--silent` buffers
   the final answer and suppresses routine diagnostics. `-t N` sets the
-  OpenBLAS thread count, default 8.
+  CPU worker count, default 8. GPU builds ignore this option.
 * `--json` writes one object per recording with `file`, `text`, `audio_s`,
   `wall_ms`, `encoder_ms`, `decoder_ms`, `tokens` and `segments`.
   `--timestamps` implies JSON and adds `words`, an array of
@@ -128,12 +141,10 @@ an error on exhaustion.
 See [cohere_asr.h](cohere_asr.h) and the [executable API test](tests/api.c).
 Build `libcohere_asr.a`, `libcohere_asr_cuda.a`, `libcohere_asr_rocm.a` or
 `libcohere_asr_metal.a` with Make and link one archive with the corresponding
-libraries shown in the [Makefile](Makefile). For example, on Linux
-
-```sh
-make libcohere_asr.a
-cc -I. tests/api.c libcohere_asr.a $(pkg-config --libs openblas) -lm -o build/api-example
-```
+libraries shown in the [Makefile](Makefile). For example, `make build/api-blas`
+builds the CPU archive and links the example with the appropriate OpenMP
+flags. When linking your own program, include `-fopenmp` if the archive
+was compiled with it.
 
 Load a context once with `cohere_load(dir, threads)`. Initialize
 `cohere_options` to zero to use the offline defaults. Pass mono 16 kHz
@@ -143,8 +154,9 @@ so set `segment_sec` and `search_sec` explicitly for shorter live windows.
 Set `emit` for incremental text. For word times, load with
 `cohere_load_timed` and set `word`. Both callbacks receive `userdata`
 and transient strings valid during the call. Serialize requests per
-context. OpenBLAS thread selection is process-wide. Free returned strings
-and PCM with `free` and release the context with `cohere_free`.
+context. OpenBLAS thread selection is process-wide. Passing zero for
+`threads` leaves that setting unchanged and disables outer parallelism.
+Free returned strings and PCM with `free` and release the context with `cohere_free`.
 
 ### Internals
 
@@ -155,11 +167,16 @@ and PCM with `free` and release the context with `cohere_free`.
 * [cohere_asr.c](cohere_asr.c) contains 8× convolutional subsampling,
   the 24- or 48-layer FastConformer encoder, bridge, 4- or 8-layer decoder,
   cross-attention and self-attention caches, greedy generation and UTF-8 output.
+  It evaluates the six prompt tokens together with a causal mask and
+  computes logits only for the last prompt position.
 * [cpu.c](cpu.c) implements FP32 CPU execution. [gpu.cu](gpu.cu) uses
-  cuBLAS or rocBLAS, and [metal.m](metal.m) dispatches the embedded Metal
-  [matrix kernels](shaders.metal). The three GPU backends share
+  cuBLAS, rocBLAS or RDNA 3 matrix instructions. [metal.m](metal.m)
+  dispatches the embedded Metal [matrix kernels](shaders.metal). The
+  three GPU backends share
   [attention, normalization and decoding kernels](gpu_kernels.h).
   Dense GPU weights are FP16 with FP32 accumulation and residuals.
+  A single pass normalizes each self-attention head, applies rotary
+  embeddings and writes decoder keys into the cache.
 * [timing.c](timing.c) runs the auxiliary CTC and word-boundary heads,
   tokenizes the recognized text with a second BPE vocabulary, and uses
   dynamic programming to align words and refine boundaries on a 10 ms
@@ -179,7 +196,11 @@ python3 tests/regression.py ./cohere_asr_rocm cohere-transcribe-2.0 --languages 
 ```
 
 Test targets exercise the archive, CLI, malformed input, silence, resampling,
-multiple requests, live output before EOF and multi-chunk timestamps. They
-then compare both modes for 28 public clips against the pinned model outputs.
+multiple requests, live output before EOF and multi-chunk timestamps. CUDA
+and ROCm tests compare graph replay with the eager decoder across inputs
+from 20 ms to 35 seconds in varying order. The tests then compare both modes
+for 28 public clips against the pinned model outputs.
 Use `--max-cer 0` for strict character equality or `--out results.jsonl` to
-inspect individual comparisons. See [measurements and limitations](BENCHMARKS.md).
+inspect individual comparisons. Run `python3 tests/bench.py --help` for
+repeatable latency measurements and comparison against a second binary.
+See [measurements and limitations](BENCHMARKS.md).

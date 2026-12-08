@@ -9,7 +9,7 @@ enum operation {
     SUBSAMPLE,
     TRANSPOSE,
     NORM,
-    ROPE,
+    HEAD_NORM,
     ATTENTION,
     CACHE,
     WINDOW,

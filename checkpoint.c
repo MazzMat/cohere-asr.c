@@ -232,38 +232,47 @@ static buf vector(checkpoint *f, const char *base, const char *key, int n) {
     for (int i = 0; i < n; i++) tmp[i] = unpack(v[i]);
     return upload(f, tmp, n);
 }
-static buf matrix(checkpoint *f, const char *base, const char *key, int n, int k, int rank) {
-    const uint16_t *w = get(f, base, key, n, k, rank >= 3, rank == 4);
+/* Audio projections operate on whole frames. Decoder projections also
+ * serve the single-token path and may use a different CPU weight layout. */
+enum matrix_kind { LINEAR, TOKEN_LINEAR, POINTWISE_1D, POINTWISE_2D };
+static buf matrix(checkpoint *f, const char *base, const char *key, int n, int k,
+                  enum matrix_kind kind) {
+    const uint16_t *w =
+        get(f, base, key, n, k, kind == POINTWISE_1D || kind == POINTWISE_2D, kind == POINTWISE_2D);
     if (!w) return NULL;
-    buf b = dev_weight(f->dev, (size_t)n * k, w);
+    buf b = dev_weight(f->dev, (size_t)n * k, w, kind == TOKEN_LINEAR);
     if (!b) f->bad = 1;
     return b;
 }
-static affine dense(checkpoint *f, const char *base, const char *key, int n, int k, int rank,
-                    int bias) {
+static affine dense(checkpoint *f, const char *base, const char *key, int n, int k,
+                    enum matrix_kind kind, int bias) {
     char path[192];
     snprintf(path, sizeof path, "%s%s", base, key);
     affine t;
-    t.w = matrix(f, path, ".weight", n, k, rank);
+    t.w = matrix(f, path, ".weight", n, k, kind);
     t.b = bias ? vector(f, path, ".bias", n) : NULL;
     return t;
 }
 static feedforward mlp(checkpoint *f, const char *base, int w, int encoder) {
+    enum matrix_kind kind = encoder ? LINEAR : TOKEN_LINEAR;
     feedforward ff;
-    ff.gate = dense(f, base, ".gate_proj", 3 * w, w, 2, encoder);
-    ff.up = dense(f, base, ".up_proj", 3 * w, w, 2, encoder);
-    ff.down = dense(f, base, ".down_proj", w, 3 * w, 2, encoder);
+    ff.gate = dense(f, base, ".gate_proj", 3 * w, w, kind, encoder);
+    ff.up = dense(f, base, ".up_proj", 3 * w, w, kind, encoder);
+    ff.down = dense(f, base, ".down_proj", w, 3 * w, kind, encoder);
     ff.norm = NULL;
     return ff;
 }
 static attention attn(checkpoint *f, const char *base, int w, int encoder, int kv) {
+    enum matrix_kind kind = encoder ? LINEAR : TOKEN_LINEAR;
+    /* Only the decoder self-attention K/V grow one token at a time. */
+    enum matrix_kind keys = !encoder && kv == KV ? TOKEN_LINEAR : LINEAR;
     attention a = {0};
-    a.q = matrix(f, base, encoder ? ".linear_q.weight" : ".q_proj.weight", w, w, 2);
-    a.k = matrix(f, base, encoder ? ".linear_k.weight" : ".k_proj.weight", kv, w, 2);
-    a.v = matrix(f, base, encoder ? ".linear_v.weight" : ".v_proj.weight", kv, w, 2);
+    a.q = matrix(f, base, encoder ? ".linear_q.weight" : ".q_proj.weight", w, w, kind);
+    a.k = matrix(f, base, encoder ? ".linear_k.weight" : ".k_proj.weight", kv, w, keys);
+    a.v = matrix(f, base, encoder ? ".linear_v.weight" : ".v_proj.weight", kv, w, keys);
     a.qn = vector(f, base, ".q_norm.weight", w / 8);
     a.kn = vector(f, base, ".k_norm.weight", w / 8);
-    a.out = dense(f, base, encoder ? ".linear_out" : ".o_proj", w, w, 2, encoder);
+    a.out = dense(f, base, encoder ? ".linear_out" : ".o_proj", w, w, kind, encoder);
     return a;
 }
 static void depthwise(checkpoint *f, enc_layer *l, const char *path, int w) {
@@ -295,7 +304,7 @@ static int bind_weights(checkpoint *f, cohere_ctx *m) {
         if (i == 1 || i == 4) continue;
         snprintf(path, sizeof path, "encoder.pre_encode.conv.%d", i);
         if (i == 3 || i == 6)
-            m->conv[i] = dense(f, path, "", 256, 256, 4, 1);
+            m->conv[i] = dense(f, path, "", 256, 256, POINTWISE_2D, 1);
         else {
             const uint16_t *v = get(f, path, ".weight", 256, 1, 3, 3);
             if (!v) return 0;
@@ -305,7 +314,7 @@ static int bind_weights(checkpoint *f, cohere_ctx *m) {
             m->conv[i].b = vector(f, path, ".bias", 256);
         }
     }
-    m->sub = dense(f, "encoder.pre_encode.out", "", w, 4096, 2, 1);
+    m->sub = dense(f, "encoder.pre_encode.out", "", w, 4096, LINEAR, 1);
     m->enc_norm = vector(f, "encoder.final_norm", ".weight", w);
     for (int i = 0; i < m->nenc && !f->bad; i++) {
         enc_layer *l = m->enc + i;
@@ -321,13 +330,14 @@ static int bind_weights(checkpoint *f, cohere_ctx *m) {
         l->self.norm = vector(f, base, ".norm_self_att.weight", w);
         l->norm = vector(f, base, ".norm_conv.weight", w);
         snprintf(path, sizeof path, "%s.conv", base);
-        l->pw1 = dense(f, path, ".pointwise_conv1", 2 * w, w, 3, 1);
-        l->pw2 = dense(f, path, ".pointwise_conv2", w, w, 3, 1);
+        l->pw1 = dense(f, path, ".pointwise_conv1", 2 * w, w, POINTWISE_1D, 1);
+        l->pw2 = dense(f, path, ".pointwise_conv2", w, w, POINTWISE_1D, 1);
         depthwise(f, l, path, w);
     }
     const char *decoder = "transf_decoder._decoder";
-    m->bridge = matrix(f, decoder, ".encoder_bridge.weight", DEC, w, 2);
-    m->embedding = matrix(f, decoder, ".embedding.token_embedding.weight", VOCAB, DEC, 2);
+    m->bridge = matrix(f, decoder, ".encoder_bridge.weight", DEC, w, LINEAR);
+    m->embedding =
+        matrix(f, decoder, ".embedding.token_embedding.weight", VOCAB, DEC, TOKEN_LINEAR);
     m->dec_norm = vector(f, decoder, ".final_norm.weight", DEC);
     for (int i = 0; i < m->ndec && !f->bad; i++) {
         dec_layer *l = m->dec + i;
@@ -397,7 +407,7 @@ static buf classifier(checkpoint *f, const char *path, int n, int pad, int k, fl
         return NULL;
     }
     memcpy(weights, src, (size_t)n * k * 2);
-    buf w = dev_weight(f->dev, (size_t)pad * k, weights);
+    buf w = dev_weight(f->dev, (size_t)pad * k, weights, 0);
     free(weights);
     if (!w) f->bad = 1;
     return w;
@@ -405,7 +415,7 @@ static buf classifier(checkpoint *f, const char *path, int n, int pad, int k, fl
 static buf conv5(checkpoint *f, const char *path, int k) {
     const uint16_t *w = get(f, path, ".weight", 256, k, 5, 0);
     if (!w) return NULL;
-    buf dst = dev_weight(f->dev, (size_t)256 * k * 5, w);
+    buf dst = dev_weight(f->dev, (size_t)256 * k * 5, w, 0);
     if (!dst) f->bad = 1;
     return dst;
 }
@@ -413,7 +423,7 @@ static int load_heads(checkpoint *f, cohere_ctx *m) {
     timing *h = m->times;
     h->ctc = classifier(f, "aux_ctc.heads.8.net.1", BLANK + 1, CTC_PAD, m->width, h->ctc_bias);
     const char *base = "aux_ctc.boundary_head";
-    h->enc = matrix(f, base, ".enc_proj.weight", 256, m->width, 2);
+    h->enc = matrix(f, base, ".enc_proj.weight", 256, m->width, LINEAR);
     h->mel = conv5(f, "aux_ctc.boundary_head.mel_proj", 128);
     const uint16_t *sub = get(f, base, ".sub", 8, 256, 0, 0);
     const uint16_t *e = get(f, base, ".enc_proj.bias", 256, 0, 0, 0);
@@ -431,7 +441,7 @@ static int load_heads(checkpoint *f, cohere_ctx *m) {
         snprintf(conv, sizeof conv, "%s.conv", path);
         h->conv[i].w = conv5(f, conv, 256);
         h->conv[i].b = vector(f, conv, ".bias", 256);
-        h->point[i] = dense(f, path, ".pw", 256, 256, 3, 1);
+        h->point[i] = dense(f, path, ".pw", 256, 256, POINTWISE_1D, 1);
     }
     h->classifier = classifier(f, "aux_ctc.boundary_head.out", 2, 32, 256, h->out_bias);
     return !f->bad;

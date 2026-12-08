@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -14,6 +15,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--check-graphs", action="store_true",
+                        help="compare CUDA/HIP decoder replay with eager execution")
     args = parser.parse_args()
     base = args.model / "tests"
     samples = json.loads((base / "samples.json").read_text())["samples"]
@@ -24,8 +27,9 @@ def main():
         pcm = f.readframes(f.getnframes())
     cmd = [str(args.binary.resolve()), "-d", str(args.model)]
 
-    def run(*extra, data=None, fail=False):
-        result = subprocess.run(cmd + list(extra), input=data, capture_output=True, timeout=120)
+    def run(*extra, data=None, fail=False, env=None):
+        result = subprocess.run(cmd + list(extra), input=data, capture_output=True,
+                                timeout=120, env=env)
         if bool(result.returncode) != fail or result.returncode < 0:
             raise RuntimeError(f"{extra} returned {result.returncode}: {result.stderr!r}")
         if not fail and "--silent" in extra and result.stderr:
@@ -62,6 +66,28 @@ def main():
     other = next(s for s in samples if s["language"] == "it" and s != sample)
     with wave.open(str(base / other["audio"])) as f:
         lead = f.readframes(f.getnframes())
+    if args.check_graphs:
+        # Capture on a short input, then reuse the graph at both extremes
+        # of the encoder window. Reversing the order checks for stale keys.
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for n in (320, 1265, 64001, 560000, 34927):
+                path = Path(tmp) / f"{n}.wav"
+                with wave.open(str(path), "wb") as w:
+                    w.setparams((1, 2, 16000, 0, "NONE", ""))
+                    w.writeframes((pcm + lead)[:2*n])
+                files.append(path)
+            requests = "".join(f"it\tverbatim\t{p}\n" for p in files + files[::-1])
+
+            def decode(graphs):
+                lines = run("-S", "35", "--batch", "--silent", "--json",
+                            data=requests.encode(), env=dict(os.environ, COHERE_GRAPHS=graphs))
+                return [(r["text"], r["tokens"], r["segments"])
+                        for r in map(json.loads, lines.splitlines())]
+
+            graph = decode("1")
+            assert len(graph) == 2*len(files) and graph == graph[::-1] == decode("0")
+
     long_clip = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "it",
                                data=lead + bytes(7*32000) + pcm))
     assert long_clip["segments"] == 2

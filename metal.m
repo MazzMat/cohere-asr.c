@@ -13,7 +13,7 @@ static const unsigned char shaders[] = {
 typedef struct {
     int n, p, q, r, op;
 } Params;
-enum pipeline { POINT, ROTARY, RMS, ATTEND, SELECT, ROW, GEMV, PACK, GEMM, GROUP, COUNT };
+enum pipeline { POINT, HEADS, RMS, ATTEND, SELECT, ROW, GEMV, PACK, GEMM, GROUP, COUNT };
 @interface MetalState : NSObject {
   @public
     id<MTLDevice> gpu;
@@ -60,7 +60,7 @@ device *dev_open(int threads) {
             return NULL;
         }
         NSArray *names = @[
-            @"pointwise", @"rotary", @"rms_norm", @"attend", @"select_token", @"token_row",
+            @"pointwise", @"head_norm", @"rms_norm", @"attend", @"select_token", @"token_row",
             @"matrix_vector", @"pack_rows", @"matmul", @"group_norm"
         ];
         for (int i = 0; i < COUNT; i++) {
@@ -122,16 +122,25 @@ buf dev_alloc(device *d, size_t count, const float *init) {
     if (b && init) memcpy(buffer(b).contents, init, count * 4);
     return b;
 }
-buf dev_weight(device *d, size_t count, const uint16_t *src) {
+buf dev_weight(device *d, size_t count, const uint16_t *src, int per_token) {
+    (void)per_token;
     buf b = allocate(d, count * 2);
     if (!b) return NULL;
     _Float16 *dst = buffer(b).contents;
-    for (size_t i = 0; i < count; i++) {
-        uint32_t bits = (uint32_t)src[i] << 16;
-        float f;
-        memcpy(&f, &bits, 4);
-        dst[i] = (_Float16)f;
-    }
+    /* The checkpoint is mapped. Convert separate pages in parallel
+     * and wait for all readers before the loader releases the mapping. */
+    const size_t chunk = 131072;
+    size_t jobs = (count + chunk - 1) / chunk;
+    dispatch_apply(jobs, DISPATCH_APPLY_AUTO, ^(size_t job) {
+      size_t end = (job + 1) * chunk;
+      if (end > count) end = count;
+      for (size_t i = job * chunk; i < end; i++) {
+          uint32_t bits = (uint32_t)src[i] << 16;
+          float f;
+          memcpy(&f, &bits, 4);
+          dst[i] = (_Float16)f;
+      }
+    });
     return b;
 }
 void dev_write(device *d, buf y, const float *x, size_t count) {
@@ -180,9 +189,9 @@ void launch(device *d, enum operation op, buf y, buf a, buf b, buf c, int n, int
         pipeline = RMS;
         count = n;
     }
-    if (op == ROPE) {
-        pipeline = ROTARY;
-        count = groups(n * p / 2);
+    if (op == HEAD_NORM) {
+        pipeline = HEADS;
+        count = (n + 7) / 8;
     }
     if (op == ATTENTION) {
         pipeline = ATTEND;
@@ -205,8 +214,19 @@ void linear(device *d, buf y, buf x, buf w, int m, int n, int k) {
         dispatch(d, GEMM, y, tmp, w, NULL, (Params){m, n, k, 0, 0}, n / 32, (m + 31) / 32);
     }
 }
-void embedding(device *d, buf y, buf w, int token) {
-    dispatch(d, ROW, y, w, NULL, NULL, (Params){token, 0, 0, 0, 0}, 4, 1);
+void embedding(device *d, buf y, int row, buf w, int token) {
+    dispatch(d, ROW, y, w, NULL, NULL, (Params){token, row, 0, 0, 0}, 4, 1);
+}
+int dev_replay(device *d, int token, int pos, int frames) {
+    (void)d;
+    (void)token;
+    (void)pos;
+    (void)frames;
+    return 0;
+}
+int dev_commit(device *d) {
+    (void)d;
+    return 1;
 }
 int top_token(device *d, buf logits) {
     MetalState *s = state(d);

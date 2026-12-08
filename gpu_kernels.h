@@ -43,8 +43,14 @@ FN float warp_sum(float x) {
 #define WARP_SUM(x) warp_sum(x)
 #endif
 
+struct DecodeStep {
+    int token, position, frames;
+};
 struct Params {
     int n, p, q, r, op;
+#ifndef __METAL_VERSION__
+    const DecodeStep *step = nullptr;
+#endif
 };
 #define FLOAT_ARGS                                                                                 \
     ARG(float, y, 0), ARG(const float, a, 1), ARG(const float, b, 2), ARG(const float, c, 3),      \
@@ -103,6 +109,9 @@ KERNEL void pointwise(FLOAT_ARGS) {
         y[i] = a[(idx / 4096) * 4096 + (idx % 16) * 256 + (idx / 16) % 256];
         break;
     case CACHE:
+#ifndef __METAL_VERSION__
+        if (s.step) p = s.step->position * n;
+#endif
         y[i + p] = a[i];
         break;
     case WINDOW: {
@@ -127,23 +136,48 @@ KERNEL void pointwise(FLOAT_ARGS) {
     }
     }
 }
-KERNEL void rotary(FLOAT_ARGS) {
+/* One subgroup normalizes one head. Self-attention applies RoPE in the
+ * same pass and the decoder's four key heads write straight into the cache.
+ * Cross-attention passes q=0 and needs only the normalization. */
+KERNEL void head_norm(FLOAT_ARGS) {
     INDEX;
-    int halfdim = s.p / 2;
-    if ((int)i >= s.n * halfdim) return;
-    int row = i / halfdim, pair = i % halfdim;
-    float theta = (row / s.q + s.r) * pow(10000.f, -float(pair) / halfdim);
-    float co = cos(theta), si = sin(theta);
-    int j = row * s.p + pair;
-    float x = a[j], z = a[j + halfdim];
-    y[j] = x * co - z * si;
-    y[j + halfdim] = z * co + x * si;
+    int row = i / 32, x = lane % 32, dim = s.p, heads = s.q, pos = s.r;
+    if (row >= s.n) return;
+#ifndef __METAL_VERSION__
+    if (s.step) pos = s.step->position;
+#endif
+    float sum = 0;
+    for (int h = x; h < dim; h += 32) {
+        float z = a[row * dim + h];
+        sum += z * z;
+    }
+    sum = WARP_SUM(sum);
+#if defined(__HIPCC__)
+    sum = __shfl(sum, 0, 32);
+#elif !defined(__METAL_VERSION__)
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+#endif
+    float scale = RSQRT(sum / dim + 2.44140625e-10f);
+    if (!heads) {
+        for (int h = x; h < dim; h += 32) y[row * dim + h] = a[row * dim + h] * scale * b[h];
+        return;
+    }
+    int halfdim = dim / 2, dest = (heads == 4 ? pos * heads : 0) + row;
+    for (int h = x; h < halfdim; h += 32) {
+        float theta = (row / heads + pos) * pow(10000.f, -float(h) / halfdim);
+        float co = cos(theta), si = sin(theta);
+        float u = a[row * dim + h] * scale * b[h];
+        float v = a[row * dim + h + halfdim] * scale * b[h + halfdim];
+        y[dest * dim + h] = u * co - v * si;
+        y[dest * dim + h + halfdim] = v * co + u * si;
+    }
 }
 
 KERNEL void rms_norm(FLOAT_ARGS) {
     INDEX;
     LOCAL float sums[8];
     int base = block * s.p;
+    a += s.q;
     float sum = 0;
     for (int j = lane; j < s.p; j += 256) {
         float x = a[base + j];
@@ -161,29 +195,36 @@ KERNEL void rms_norm(FLOAT_ARGS) {
 KERNEL void attend(FLOAT_ARGS) {
     INDEX;
     LOCAL float scores[512];
-    LOCAL float scratch[256];
+    LOCAL float scratch[8], partial[8 * 160];
     int keys = s.p, dim = s.q, kvheads = s.r;
+#ifndef __METAL_VERSION__
+    if (s.step) keys = kvheads == 4 ? s.step->position + 1 : s.step->frames;
+#endif
+    if (kvheads == 4 && s.n > 1) keys -= s.n - 1 - int(block / 8); /* causal prompt */
     int head = block % 8, kv = (head * kvheads / 8) * dim;
     int stride = kvheads * dim;
-    /* One subgroup computes one Q.K. The full row fits in threadgroup
-     * memory for both the 35-second encoder and all decoder positions. */
-    for (int j = lane / 32; j < keys; j += 8) {
-        float dot = 0;
-        for (int h = lane % 32; h < dim; h += 32)
-            dot += a[block * dim + h] * b[j * stride + kv + h];
-        dot = WARP_SUM(dot);
-        if ((lane & 31) == 0) scores[j] = dot * RSQRT(float(dim));
-    }
-    SYNC;
+    int warp = lane / 32, x = lane % 32;
+    /* Each subgroup handles every eighth key. Keep the query resident
+     * across keys. The encoder has 96 or 160 channels per head, decoder 128. */
+    int base = block * dim + x;
+    float q0 = a[base], q1 = a[base + 32], q2 = a[base + 64];
+    float q3 = dim >= 128 ? a[base + 96] : 0, q4 = dim == 160 ? a[base + 128] : 0;
     float mx = -3.4028234e38f;
-    for (int j = lane; j < keys; j += 256) mx = fmax(mx, scores[j]);
-    scratch[lane] = mx;
-    SYNC;
-    for (int step = 128; step; step /= 2) {
-        if ((int)lane < step) scratch[lane] = fmax(scratch[lane], scratch[lane + step]);
-        SYNC;
+    for (int j = warp; j < keys; j += 8) {
+        int k = j * stride + kv + x;
+        float dot = q0 * b[k] + q1 * b[k + 32] + q2 * b[k + 64];
+        if (dim >= 128) dot += q3 * b[k + 96];
+        if (dim == 160) dot += q4 * b[k + 128];
+        dot = WARP_SUM(dot) * RSQRT(float(dim));
+        if (!x) {
+            scores[j] = dot;
+            mx = fmax(mx, dot);
+        }
     }
+    if (!x) scratch[warp] = mx;
+    SYNC;
     mx = scratch[0];
+    for (int j = 1; j < 8; j++) mx = fmax(mx, scratch[j]);
     SYNC;
     float sum = 0;
     for (int j = lane; j < keys; j += 256) {
@@ -192,13 +233,34 @@ KERNEL void attend(FLOAT_ARGS) {
         sum += z;
     }
     sum = WARP_SUM(sum);
-    if ((lane & 31) == 0) scratch[lane / 32] = sum;
+    if (!x) scratch[warp] = sum;
+    SYNC;
+    /* Split the value reduction over keys as well as channels. This
+     * avoids a dependency chain as long as the utterance on a single lane. */
+    float v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0;
+    for (int j = warp; j < keys; j += 8) {
+        int k = j * stride + kv + x;
+        float z = scores[j];
+        v0 += z * c[k];
+        v1 += z * c[k + 32];
+        v2 += z * c[k + 64];
+        if (dim >= 128) v3 += z * c[k + 96];
+        if (dim == 160) v4 += z * c[k + 128];
+    }
+    int k = warp * 160 + x;
+    partial[k] = v0;
+    partial[k + 32] = v1;
+    partial[k + 64] = v2;
+    if (dim >= 128) partial[k + 96] = v3;
+    if (dim == 160) partial[k + 128] = v4;
     SYNC;
     if ((int)lane < dim) {
-        sum = 0;
-        for (int j = 0; j < 8; j++) sum += scratch[j];
         float v = 0;
-        for (int j = 0; j < keys; j++) v += scores[j] * c[j * stride + kv + lane];
+        sum = 0;
+        for (int j = 0; j < 8; j++) {
+            sum += scratch[j];
+            v += partial[j * 160 + lane];
+        }
         y[block * dim + lane] = v / sum;
     }
 }
@@ -222,19 +284,47 @@ KERNEL void select_token(ARG(int, y, 0), ARG(const float, a, 1) GRID) {
 
 KERNEL void token_row(ARG(float, y, 0), ARG(const half, table, 1), PARAMS GRID) {
     INDEX;
-    if (i < 1024) y[i] = float(table[s.n * 1024 + i]);
+    int token = s.n;
+#ifndef __METAL_VERSION__
+    if (s.step) token = s.step->token;
+#endif
+    if (i < 1024) y[s.p * 1024 + i] = float(table[token * 1024 + i]);
 }
 KERNEL void cast_half(ARG(half, y, 0), ARG(const float, a, 1), PARAMS GRID) {
     INDEX;
-    if ((int)i < s.n) y[i] = half(a[i]);
+    if ((int)i < s.p) y[i] = (int)i < s.n ? half(a[i]) : half(0.f);
 }
 KERNEL void matrix_vector(ARG(float, y, 0), ARG(const float, a, 1), ARG(const half, w, 2),
                           PARAMS GRID) {
     INDEX;
     int row = block * 8 + lane / 32;
     if (row >= s.n) return;
-    float sum = 0;
-    for (int j = lane % 32; j < s.p; j += 32) sum += float(w[row * s.p + j]) * a[j];
+    /* The decoder widths are multiples of 128. Four adjacent values per
+     * lane keep the memory transactions wide and the four FMAs independent. */
+    GLOBAL const float4 *x4 = (GLOBAL const float4 *)a;
+    float sx = 0, sy = 0, sz = 0, sw = 0;
+    for (int j = lane % 32; j < s.p / 4; j += 32) {
+        float4 v = x4[j];
+        int offset = row * (s.p / 4) + j;
+#ifdef __METAL_VERSION__
+        float4 h = float4(((device const half4 *)w)[offset]);
+        sx += h.x * v.x;
+        sy += h.y * v.y;
+        sz += h.z * v.z;
+        sw += h.w * v.w;
+#else
+        struct alignas(8) Pack {
+            half2 a, b;
+        };
+        Pack h = ((const Pack *)w)[offset];
+        float2 lo = __half22float2(h.a), hi = __half22float2(h.b);
+        sx += lo.x * v.x;
+        sy += lo.y * v.y;
+        sz += hi.x * v.z;
+        sw += hi.y * v.w;
+#endif
+    }
+    float sum = (sx + sy) + (sz + sw);
     sum = WARP_SUM(sum);
     if ((lane & 31) == 0) y[row] = sum;
 }

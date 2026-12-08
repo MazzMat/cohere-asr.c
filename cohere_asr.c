@@ -129,14 +129,12 @@ static void self_attention(cohere_ctx *m, attention *a, int rows, int w, dec_lay
     linear(d, m->q, m->z, a->q, rows, w, w);
     linear(d, m->k, m->z, a->k, rows, kv, w);
     linear(d, m->val, m->z, a->v, rows, kv, w);
-    launch(d, NORM, m->q, m->q, a->qn, NULL, rows * 8, dim, 0, 0);
-    launch(d, NORM, m->k, m->k, a->kn, NULL, rows * heads, dim, 0, 0);
-    launch(d, ROPE, m->q, m->q, NULL, NULL, rows * 8, dim, 8, pos);
-    launch(d, ROPE, m->k, m->k, NULL, NULL, rows * heads, dim, heads, pos);
+    launch(d, HEAD_NORM, m->q, m->q, a->qn, NULL, rows * 8, dim, 8, pos);
+    launch(d, HEAD_NORM, cache ? cache->key : m->k, m->k, a->kn, NULL, rows * heads, dim, heads,
+           pos);
     if (cache) {
-        launch(d, CACHE, cache->key, m->k, NULL, NULL, KV, pos * KV, 0, 0);
-        launch(d, CACHE, cache->value, m->val, NULL, NULL, KV, pos * KV, 0, 0);
-        launch(d, ATTENTION, m->att, m->q, cache->key, cache->value, 1, pos + 1, dim, heads);
+        launch(d, CACHE, cache->value, m->val, NULL, NULL, rows * KV, pos * KV, 0, 0);
+        launch(d, ATTENTION, m->att, m->q, cache->key, cache->value, rows, pos + rows, dim, heads);
     } else
         launch(d, ATTENTION, m->att, m->q, m->k, m->val, rows, rows, dim, heads);
     residual(m, a->out, m->att, rows, w, w, 0);
@@ -190,27 +188,37 @@ static int encode(cohere_ctx *m, const float *pcm, int count, int timed) {
         dec_layer *l = m->dec + i;
         linear(d, l->audio_key, m->projected, l->cross.k, t, DEC, DEC);
         linear(d, l->audio_value, m->projected, l->cross.v, t, DEC, DEC);
-        launch(d, NORM, l->audio_key, l->audio_key, l->cross.kn, NULL, t * 8, 128, 0, 0);
+        launch(d, HEAD_NORM, l->audio_key, l->audio_key, l->cross.kn, NULL, t * 8, 128, 0, 0);
     }
     return dev_sync(d) ? t : 0;
 }
-static int decode(cohere_ctx *m, int t, int token, int pos) {
+/* Evaluate all prompt rows together. The four-KV-head self-attention
+ * masks future positions. Only the last row needs output logits. */
+static void decode_step(cohere_ctx *m, int t, const int *tokens, int pos, int rows) {
     device *d = m->dev;
-    embedding(d, m->x, m->embedding, token);
+    for (int r = 0; r < rows; r++) embedding(d, m->x, r, m->embedding, tokens[r]);
     for (int i = 0; i < m->ndec; i++) {
         dec_layer *l = m->dec + i;
-        self_attention(m, &l->self, 1, DEC, l, pos);
+        self_attention(m, &l->self, rows, DEC, l, pos);
         attention *a = &l->cross;
-        launch(d, NORM, m->z, m->x, a->norm, NULL, 1, DEC, 0, 0);
-        linear(d, m->q, m->z, a->q, 1, DEC, DEC);
-        launch(d, NORM, m->q, m->q, a->qn, NULL, 8, 128, 0, 0);
-        launch(d, ATTENTION, m->att, m->q, l->audio_key, l->audio_value, 1, t, 128, 8);
-        residual(m, a->out, m->att, 1, DEC, DEC, 0);
-        feed_forward(m, &l->ff, 1, DEC);
+        launch(d, NORM, m->z, m->x, a->norm, NULL, rows, DEC, 0, 0);
+        linear(d, m->q, m->z, a->q, rows, DEC, DEC);
+        launch(d, HEAD_NORM, m->q, m->q, a->qn, NULL, rows * 8, 128, 0, 0);
+        launch(d, ATTENTION, m->att, m->q, l->audio_key, l->audio_value, rows, t, 128, 8);
+        residual(m, a->out, m->att, rows, DEC, DEC, 0);
+        feed_forward(m, &l->ff, rows, DEC);
     }
-    if (pos < 5) return 0;
-    launch(d, NORM, m->z, m->x, m->dec_norm, NULL, 1, DEC, 0, 0);
+    launch(d, NORM, m->z, m->x, m->dec_norm, NULL, 1, DEC, (rows - 1) * DEC, 0);
     linear(d, m->logits, m->z, m->embedding, 1, VOCAB, DEC);
+}
+static int decode(cohere_ctx *m, int t, const int *prompt, int token, int pos) {
+    device *d = m->dev;
+    if (pos == PROMPT - 1)
+        decode_step(m, t, prompt, 0, PROMPT);
+    else if (!dev_replay(d, token, pos, t)) {
+        decode_step(m, t, &token, pos, 1);
+        if (!dev_commit(d)) decode_step(m, t, &token, pos, 1);
+    }
     return top_token(d, m->logits);
 }
 
@@ -299,7 +307,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
     output out = {
         .text = calloc(1, 1), .capacity = 1, .opts = opts, .space = lang != 50 && lang != 98};
     if (!out.text) return NULL;
-    int prompt[] = {13764, 7, 4, 5, opts->clean ? 222 : 221, lang};
+    int prompt[PROMPT] = {13764, 7, 4, 5, opts->clean ? 222 : 221, lang};
     float *buffer = NULL;
     int eof = !reader;
     if (reader) {
@@ -336,10 +344,9 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             int id = 0, pieces[LIMIT], npieces = 0;
             size_t start = out.len;
             out.first = 1;
-            for (int pos = 0; pos < LIMIT - 1; pos++) {
-                id = decode(m, t, pos < 6 ? prompt[pos] : id, pos);
+            for (int pos = PROMPT - 1; pos < LIMIT - 1; pos++) {
+                id = decode(m, t, prompt, id, pos);
                 if (id < 0 || id >= VOCAB) goto fail;
-                if (pos < 5) continue;
                 if (id == 3) break;
                 if (!piece(&out, m, id)) goto fail;
                 int end = (int)(out.len - start);

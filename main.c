@@ -15,7 +15,7 @@ static void usage(FILE *f) {
                "  --clean                 shorthand for --transcript-mode clean\n"
                "  -S SECONDS              maximum chunk length, 1..35 (default 35)\n"
                "  -W SECONDS              quiet-cut window, (0,35] (default 5)\n"
-               "  -t THREADS              OpenBLAS worker count (default 8)\n"
+               "  -t THREADS              CPU worker count (default 8)\n"
                "  --silent                print only the completed transcript\n"
                "  --timestamps            JSON with word start and end times in seconds\n"
                "  --json                  one JSON record per input, including timings\n");
