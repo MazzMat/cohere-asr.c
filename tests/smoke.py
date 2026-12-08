@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Exercise the CLI, including live stdin before EOF and context reuse."""
+import argparse
+import io
+import json
+from pathlib import Path
+import select
+import subprocess
+import tempfile
+import wave
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("model", type=Path)
+    args = parser.parse_args()
+    base = args.model / "tests"
+    samples = json.loads((base / "samples.json").read_text())["samples"]
+    sample = next(s for s in samples if s["language"] == "it")
+    clip = base / sample["audio"]
+    expected = sample["outputs"]["verbatim"]["transcript"]
+    with wave.open(str(clip)) as f:
+        pcm = f.readframes(f.getnframes())
+    cmd = [str(args.binary.resolve()), "-d", str(args.model)]
+
+    def run(*extra, data=None, fail=False):
+        result = subprocess.run(cmd + list(extra), input=data, capture_output=True, timeout=120)
+        if bool(result.returncode) != fail or result.returncode < 0:
+            raise RuntimeError(f"{extra} returned {result.returncode}: {result.stderr!r}")
+        if not fail and "--silent" in extra and result.stderr:
+            raise RuntimeError(f"Unwanted stderr: {result.stderr!r}")
+        return result.stdout.decode().rstrip("\n")
+
+    assert "Italian (it)" in run("--list-languages")
+    for option in (["--language", "xx"], ["-S", "0"], ["-S", "36"], ["-W", "nan"], ["-t", "1.5"],
+                   ["--transcript-mode", "unrecognized"]):
+        run("-i", clip, *option, fail=True)
+
+    assert run("--silent", "--stdin", "--language", "Italian", data=pcm) == expected
+    assert run("--stdin", "--language", "it", data=clip.read_bytes()) == expected
+    assert run("--stdin", "--stream", "-S", "15", "--silent",
+               "--language", "it", data=clip.read_bytes()) == expected
+    assert not run("--silent", "--stdin", data=bytes(32000))
+    for malformed in (b"", b"\x00", b"RIFFbad", clip.read_bytes()[:54]):
+        run("--stdin", "--silent", data=malformed, fail=True)
+
+    batch = [json.loads(line) for line in run("-i", clip, "-i", clip, "--json",
+                                              "--silent").splitlines()]
+    assert len(batch) == 2 and batch[0]["text"] == batch[1]["text"]
+    assert "bambini" in batch[0]["text"] and "estorsione" in batch[0]["text"]
+    assert batch[0]["segments"] == 1
+
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as w:
+        w.setparams((2, 2, 32000, 0, "NONE", ""))
+        w.writeframes(b"".join(pcm[i:i+2]*4 for i in range(0, len(pcm), 2)))
+    stereo = run("--stdin", "--silent", data=wav.getvalue())
+    assert "bambini" in stereo and "estorsione" in stereo
+
+    # Two distinct recordings and a quiet interval spanning the 30 s cut.
+    other = next(s for s in samples if s["language"] == "it" and s != sample)
+    with wave.open(str(base / other["audio"])) as f:
+        lead = f.readframes(f.getnframes())
+    long_clip = json.loads(run("--stdin", "--timestamps", "--silent", "--language", "it",
+                               data=lead + bytes(7*32000) + pcm))
+    assert long_clip["segments"] == 2
+    assert "piumaggio" in long_clip["text"] and "bambini" in long_clip["text"]
+    words = long_clip["words"]
+    assert words[0][1] < 2 and words[-1][2] > 37
+    assert all(0 <= w[1] < w[2] <= long_clip["audio_s"] for w in words)
+    assert all(x[2] <= y[1] for x, y in zip(words, words[1:]))
+    assert next(t for w, t, _ in words if w.lower() == "bambini") >= 32
+
+    # Within one encoder window the large model can suppress identical
+    # repeats. Force exact cuts here to test independent decoder resets.
+    repeated = json.loads(run("--stdin", "--json", "--silent", "--language", "it",
+                              "-S", str(len(pcm)/32000), "-W", "0.1", data=pcm*4))
+    assert repeated["segments"] == 4
+    assert repeated["text"] == " ".join([expected]*4)
+
+    # Feed the first chunk and its one-sample lookahead. Wait for output
+    # while stdin is still open, then finish the same utterance.
+    with subprocess.Popen(cmd + ["--stream", "--stdin", "--language", "it"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as p:
+        try:
+            prefix = (8*16000+1)*2
+            p.stdin.write(pcm[:prefix])
+            p.stdin.flush()
+            if not select.select([p.stdout], [], [], 90)[0]:
+                raise RuntimeError("No streaming output before EOF")
+            first = p.stdout.read(1)
+            assert first
+            rest, err = p.communicate(pcm[prefix:], timeout=90)
+            assert p.returncode == 0, err
+            assert "bambini" in (first+rest).decode()
+        finally:
+            if p.poll() is None:
+                p.kill()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        (path/"tokenizer.json").symlink_to((args.model/"tokenizer.json").resolve())
+        (path/"model.safetensors").write_bytes(b"\xff"*32)
+        run("-d", path, "-i", clip, fail=True)
+    print(f"{args.binary} {args.model}: input, silence, segmentation, reuse and streaming passed")
+
+
+if __name__ == "__main__":
+    main()

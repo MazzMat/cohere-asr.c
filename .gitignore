@@ -1,0 +1,12 @@
+/build/
+/cohere_asr
+/cohere_asr_cuda
+/cohere_asr_rocm
+/cohere_asr_metal
+/cohere-transcribe-2.0*/
+*.o
+__pycache__/
+.DS_Store
+/download-*.log
+/results-local/
+/libcohere_asr*.a
