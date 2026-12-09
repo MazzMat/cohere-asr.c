@@ -18,6 +18,7 @@ typedef struct {
     cohere_callback emit; /* optional incremental text, valid during call */
     void *userdata;
     cohere_word_callback word; /* requires cohere_load_timed(), times in seconds */
+    int parallel;              /* chunks decoded together: 0 = backend default, 1 = one at a time */
 } cohere_options;
 
 typedef struct {

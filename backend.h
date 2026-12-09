@@ -28,6 +28,22 @@ int top_token(device *d, buf logits);
 int dev_replay(device *d, int token, int pos, int frames);
 int dev_commit(device *d);
 
+/* Parallel decoding of the chunks of one recording (CUDA only). Each
+ * decoder row has its own slot, position, token and audio length. Other
+ * backends return 0 from dev_parallel() and never receive the calls below.
+ * Otherwise it returns how many slots of slot_bytes fit (1 to 16). rows_upload()
+ * takes five arrays of ROWS_MAX: slot, position, token, frames, and the rows
+ * whose logits rows_select() returns. */
+enum { ROWS_MAX = 1024 };
+enum row_op { ROW_EMBED, ROW_HEAD_NORM, ROW_CACHE, ROW_ATTENTION, ROW_GATHER };
+int dev_parallel(device *d, size_t slot_bytes);
+int rows_upload(device *d, const int *rows);
+void rows_launch(device *d, enum row_op op, buf y, buf a, buf b, buf c, int n, int p, int q, int r);
+int rows_select(device *d, buf logits, int n, int *ids);
+void dev_copy(device *d, buf y, size_t offset, buf a, size_t count);
+/* Encoder self-attention with BLAS, or 0 to use the ATTENTION operation. */
+int attention_gemm(device *d, buf y, buf q, buf k, buf v, buf scores, int t, int dim, int heads);
+
 /* Small operations use the same argument layout on all three GPUs. */
 #include "ops.h"
 void launch(device *d, enum operation op, buf y, buf a, buf b, buf c, int n, int p, int q, int r);

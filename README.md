@@ -56,6 +56,9 @@ dependency. The build targets 64-bit little-endian Linux and macOS.
   with the current token, position and audio length. If capture is unavailable
   the decoder issues individual kernels. Set `COHERE_GRAPHS=0` to force this
   path, for example when profiling.
+* CUDA computes the encoder self-attention with two strided batched SGEMMs
+  and a row softmax, in FP32. Set `COHERE_GEMM_ATTENTION=0` to use the
+  shared attention kernel instead.
 * The Metal executable embeds its shaders. Metal compiles them at load time.
   It requires 32-lane SIMD groups and SIMD group matrix operations.
 * Override `BLAS_CFLAGS` and `BLAS_LIBS` if pkg-config cannot find OpenBLAS.
@@ -125,6 +128,16 @@ the next chunk there. `-S` sets the maximum length from 1 to 35 seconds.
 `-W` sets the search interval in seconds, capped at half a chunk. A window
 below 0.2 seconds disables the search. Digital silence is skipped.
 
+On CUDA, recordings longer than one chunk decode several chunks together.
+All cuts are found first, then each decoder step evaluates every running
+chunk, and a chunk that finishes is replaced by the next one. Text and word
+times are emitted in order once all earlier chunks are complete. `-P N`
+sets the number of chunks, up to 64. The default is up to 16, limited to
+half of the free device memory, about 45 MB per chunk for the 2B model.
+With word timestamps each chunk also keeps about 27 MB of host memory for
+its alignment scores. `-P 1` decodes the chunks one at a time. Streaming
+and live input always decode one chunk at a time.
+
 `--stream` defaults to 8-second chunks with a 1-second search window.
 Live stdin needs one sample of lookahead or EOF to close a chunk. Input
 buffering is bounded in this mode. File input and offline stdin are read
@@ -168,12 +181,16 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
   the 24- or 48-layer FastConformer encoder, bridge, 4- or 8-layer decoder,
   cross-attention and self-attention caches, greedy generation and UTF-8 output.
   It evaluates the six prompt tokens together with a causal mask and
-  computes logits only for the last prompt position.
+  computes logits only for the last prompt position. For parallel decoding
+  each row of a step carries its own chunk, position and token, so new
+  chunks enter with their prompt while others generate.
 * [cpu.c](cpu.c) implements FP32 CPU execution. [gpu.cu](gpu.cu) uses
   cuBLAS, rocBLAS or RDNA 3 matrix instructions. [metal.m](metal.m)
   dispatches the embedded Metal [matrix kernels](shaders.metal). The
   three GPU backends share
   [attention, normalization and decoding kernels](gpu_kernels.h).
+  [gpu_parallel.h](gpu_parallel.h) has the CUDA row kernels for parallel
+  decoding and the SGEMM encoder attention.
   Dense GPU weights are FP16 with FP32 accumulation and residuals.
   A single pass normalizes each self-attention head, applies rotary
   embeddings and writes decoder keys into the cache.
