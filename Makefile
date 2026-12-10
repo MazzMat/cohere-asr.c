@@ -34,11 +34,11 @@ build/%.o: %.c $(HEADERS) | build
 build/cpu.o: CPPFLAGS += $(BLAS_CFLAGS) $(OMP_FLAGS)
 cohere_asr: $(CLI) build/cpu.o
 	$(CC) $(LDFLAGS) $^ $(BLAS_LIBS) $(OMP_FLAGS) -lm -o $@
-build/cuda.o: gpu.cu gpu_kernels.h $(HEADERS) | build
+build/cuda.o: gpu.cu gpu_kernels.h gpu_parallel.h $(HEADERS) | build
 	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -c $< -o $@
 cohere_asr_cuda: $(CLI) build/cuda.o
 	$(NVCC) $^ -lcublas -o $@
-build/rocm.o: gpu.cu gpu_kernels.h $(HEADERS) | build
+build/rocm.o: gpu.cu gpu_kernels.h gpu_parallel.h $(HEADERS) | build
 	$(HIPCC) $(HIP_FLAGS) -std=c++17 -O3 --offload-arch=$(GPU_ARCH) -x hip -c $< -o $@
 cohere_asr_rocm: $(CLI) build/rocm.o
 	$(HIPCC) $^ -lrocblas -o $@
