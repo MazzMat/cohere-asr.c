@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import tempfile
 import wave
@@ -119,6 +120,26 @@ def main():
                                    "-P", str(slots), "-S", "4", "-W", "0.1", data=part*65))
             assert batch["segments"] == 65 and batch["tokens"] == 65*one["tokens"]
             assert batch["text"] == " ".join([one["text"]]*65)
+
+        # Preserve write boundaries so the check does not depend on timing
+        # or on how many tokens the OS coalesces in a pipe before we read.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.wav"
+            with wave.open(str(path), "wb") as w:
+                w.setparams((1, 2, 16000, 0, "NONE", ""))
+                w.writeframes(part*2)
+            stream = cmd + ["--language", "it", "-S", "4", "-W", "0.1", "--stream"]
+            for extra in (["-i", path], ["-i", path, "-P", "2"], ["--batch", "-P", "2"]):
+                request = f"it\tverbatim\t{path}\n".encode() if "--batch" in extra else None
+                rx, tx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                with rx, tx:
+                    subprocess.run(stream + extra, input=request, stdout=tx, stderr=subprocess.PIPE,
+                                   timeout=90, check=True)
+                    tx.close()
+                    first = rx.recv(4096)
+                    rest = b"".join(iter(lambda: rx.recv(4096), b""))
+                assert 0 < len(first) < len(one["text"].encode())
+                assert (first + rest).decode().strip() == " ".join([one["text"]]*2)
 
     # Feed the first chunk and its one-sample lookahead. Wait for output
     # while stdin is still open, then finish the same utterance.

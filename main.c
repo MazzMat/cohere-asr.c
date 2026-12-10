@@ -7,7 +7,7 @@ static void usage(FILE *f) {
     fprintf(f, "Usage: cohere_asr -d MODEL (-i file.wav | --stdin | --batch) [options]\n"
                "  -i, --input FILE        PCM16 WAV (repeat to reuse the model)\n"
                "  --stdin                 WAV or raw s16le mono 16 kHz\n"
-               "  --stream                decode in short chunks (8s default), live with --stdin\n"
+               "  --stream                sequential chunks (8s default), live with --stdin, overrides -P\n"
                "  --batch                 read language<TAB>mode<TAB>path records from stdin\n"
                "  --language NAME         language name or code (default auto)\n"
                "  --list-languages        print language choices\n"
@@ -183,6 +183,9 @@ int main(int argc, char **argv) {
         cohere_language_id(opts.language) < 0)
         goto bad;
     if (stream) {
+        /* File and batch inputs use the offline API. Parallel decoding
+         * buffers whole chunks, so disable it for incremental output. */
+        opts.parallel = 1;
         if (!opts.segment_sec) opts.segment_sec = 8;
         if (!opts.search_sec) opts.search_sec = 1;
     }

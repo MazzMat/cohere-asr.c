@@ -135,8 +135,9 @@ times are emitted in order once all earlier chunks are complete. `-P N`
 sets the number of chunks, up to 64. The default is up to 16, limited to
 half of the free device memory, about 45 MB per chunk for the 2B model.
 With word timestamps each chunk also keeps about 27 MB of host memory for
-its alignment scores. `-P 1` decodes the chunks one at a time. Streaming
-and live input always decode one chunk at a time.
+its alignment scores. `-P 1` decodes the chunks one at a time. `--stream`
+overrides `-P` for files, batch requests and stdin so text can be emitted
+as tokens are decoded.
 
 `--stream` defaults to 8-second chunks with a 1-second search window.
 Live stdin needs one sample of lookahead or EOF to close a chunk. Input

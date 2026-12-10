@@ -573,9 +573,11 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
         !(seg >= 1 && seg <= 35) || !(win >= 0 && win <= 35))
         return NULL;
     int limit = (int)(seg * RATE), window = (int)(fmin(win, seg / 2) * RATE);
-    int fit = !reader && n > (size_t)limit ? dev_parallel(m->dev, slot_bytes(m)) : 0;
-    int slots = fit && opts->parallel > 0 ? opts->parallel : fit;
-    if (slots > 1) return run_parallel(m, pcm, n, opts, stats, lang, limit, window, slots);
+    if (!reader && opts->parallel != 1 && n > (size_t)limit) {
+        int fit = dev_parallel(m->dev, slot_bytes(m));
+        int slots = fit && opts->parallel > 0 ? opts->parallel : fit;
+        if (slots > 1) return run_parallel(m, pcm, n, opts, stats, lang, limit, window, slots);
+    }
     cohere_stats st = {.audio_sec = (double)n / RATE};
     output out = {
         .text = calloc(1, 1), .capacity = 1, .opts = opts, .space = lang != 50 && lang != 98};
