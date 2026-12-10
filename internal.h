@@ -59,8 +59,11 @@ struct cohere_ctx {
     dec_layer dec[8];
     buf enc_norm, bridge, embedding, dec_norm;
     /* Scratch storage, sized once for the largest supported chunk. */
-    buf mel, sub1, sub2, x, z, u, v, q, k, val, att, projected, logits;
+    buf mel, sub1, sub2, x, z, u, v, q, k, val, att, projected, logits, scores;
     float *features;
+    /* Parallel decoding: per-slot caches and audio keys, allocated on first use. */
+    int slots;
+    buf slot_key[8], slot_value[8], slot_audio_key[8], slot_audio_value[8], slot_logits;
 };
 int bpe_init(timing *head);
 int bpe_token(timing *head, const char *name, int id);

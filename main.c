@@ -15,6 +15,8 @@ static void usage(FILE *f) {
                "  --clean                 shorthand for --transcript-mode clean\n"
                "  -S SECONDS              maximum chunk length, 1..35 (default 35)\n"
                "  -W SECONDS              quiet-cut window, (0,35] (default 5)\n"
+               "  -P CHUNKS               chunks of a file decoded together, 1..64 (CUDA, default\n"
+               "                          up to 16 by free memory; 1 decodes them in order)\n"
                "  -t THREADS              CPU worker count (default 8)\n"
                "  --silent                print only the completed transcript\n"
                "  --timestamps            JSON with word start and end times in seconds\n"
@@ -166,6 +168,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(a, "-W")) {
             opts.search_sec = numeric(argv[++i]);
             if (!(opts.search_sec > 0 && opts.search_sec <= 35)) goto bad;
+        } else if (!strcmp(a, "-P")) {
+            double n = numeric(argv[++i]);
+            if (n < 1 || n > 64 || n != (int)n) goto bad;
+            opts.parallel = (int)n;
         } else if (!strcmp(a, "-t")) {
             double n = numeric(argv[++i]);
             if (n < 1 || n > 1024 || n != (int)n) goto bad;

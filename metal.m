@@ -228,6 +228,31 @@ int dev_commit(device *d) {
     (void)d;
     return 1;
 }
+/* Parallel decoding and attention_gemm() are CUDA only. */
+int dev_parallel(device *d, size_t slot_bytes) {
+    (void)d;
+    (void)slot_bytes;
+    return 0;
+}
+int rows_upload(device *d, const int *rows) {
+    (void)d;
+    (void)rows;
+    return 0;
+}
+void rows_launch(device *d, enum row_op op, buf y, buf a, buf b, buf c, int n, int p, int q, int r) {
+    (void)d, (void)op, (void)y, (void)a, (void)b, (void)c, (void)n, (void)p, (void)q, (void)r;
+}
+int rows_select(device *d, buf logits, int n, int *ids) {
+    (void)d, (void)logits, (void)n, (void)ids;
+    return 0;
+}
+void dev_copy(device *d, buf y, size_t offset, buf a, size_t count) {
+    (void)d, (void)y, (void)offset, (void)a, (void)count;
+}
+int attention_gemm(device *d, buf y, buf q, buf k, buf v, buf scores, int t, int dim, int heads) {
+    (void)d, (void)y, (void)q, (void)k, (void)v, (void)scores, (void)t, (void)dim, (void)heads;
+    return 0;
+}
 int top_token(device *d, buf logits) {
     MetalState *s = state(d);
     dispatch(d, SELECT, (__bridge void *)s->token, logits, NULL, NULL, (Params){0}, 1, 1);

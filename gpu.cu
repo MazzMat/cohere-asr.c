@@ -44,6 +44,8 @@ struct device {
     bool capturing, eager;
     DecodeStep *step;
     DecodeStep host_step;
+    int *rows, *ids; /* parallel decoding, gpu_parallel.h */
+    bool gemm_attention;
 };
 
 static bool check(device *d, int err, const char *op, int line) {
@@ -111,6 +113,8 @@ device *dev_open(int threads) {
     d->token = (int *)allocate(d, sizeof(int));
     const char *graphs = getenv("COHERE_GRAPHS");
     d->eager = graphs && !strcmp(graphs, "0");
+    const char *gemm = getenv("COHERE_GEMM_ATTENTION");
+    d->gemm_attention = !gemm || strcmp(gemm, "0");
     d->step = (DecodeStep *)allocate(d, sizeof(DecodeStep));
     if (!d->token || !d->scratch || !d->step) {
         dev_close(d);
@@ -343,3 +347,5 @@ void launch(device *d, enum operation op, buf y, buf a, buf b, buf c, int n, int
     }
 #undef DISPATCH
 }
+
+#include "gpu_parallel.h"
