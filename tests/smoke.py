@@ -17,6 +17,8 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--check-graphs", action="store_true",
                         help="compare CUDA/HIP decoder replay with eager execution")
+    parser.add_argument("--check-parallel", action="store_true",
+                        help="exercise CUDA with up to 64 simultaneous chunks")
     args = parser.parse_args()
     base = args.model / "tests"
     samples = json.loads((base / "samples.json").read_text())["samples"]
@@ -104,6 +106,19 @@ def main():
                               "-S", str(len(pcm)/32000), "-W", "0.1", data=pcm*4))
     assert repeated["segments"] == 4
     assert repeated["text"] == " ".join([expected]*4)
+
+    if args.check_parallel:
+        # 55 simultaneous prompts exceed the old Nano encoder-sized buffers.
+        # An extra chunk forces a slot to be reused, even at the 64-slot limit.
+        part = pcm[:4*32000]
+        one = json.loads(run("--stdin", "--json", "--silent", "--language", "it",
+                             "-P", "1", data=part))
+        assert one["text"] and one["tokens"] > 0
+        for slots in (55, 64):
+            batch = json.loads(run("--stdin", "--json", "--silent", "--language", "it",
+                                   "-P", str(slots), "-S", "4", "-W", "0.1", data=part*65))
+            assert batch["segments"] == 65 and batch["tokens"] == 65*one["tokens"]
+            assert batch["text"] == " ".join([one["text"]]*65)
 
     # Feed the first chunk and its one-sample lookahead. Wait for output
     # while stdin is still open, then finish the same utterance.

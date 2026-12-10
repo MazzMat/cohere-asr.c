@@ -207,6 +207,7 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
 ./download_model.py nano --tests
 make test                   # OpenBLAS
 make test-rocm              # or test-cuda, test-metal
+python3 tests/smoke.py ./cohere_asr_cuda cohere-transcribe-2.0-nano --check-parallel
 ./download_model.py 2b --tests
 make test-rocm MODEL_DIR=cohere-transcribe-2.0
 python3 tests/regression.py ./cohere_asr_rocm cohere-transcribe-2.0 --languages it --timestamps

@@ -57,7 +57,11 @@ static cohere_ctx *load(const char *dir, int threads, int timed) {
     if (timed) WORK(m->times->hidden, MAX_FRAMES * WORD_WIDTH);
     WORK(m->sub1, ((MAX_FRAMES + 1) / 2) * 64 * 256);
     WORK(m->sub2, ((MAX_FRAMES + 3) / 4) * 32 * 256);
+    /* The encoder and decoder share scratch buffers. The first parallel
+     * step can have a full prompt in every slot, wider than Nano's encoder. */
+    _Static_assert(MAX_SLOTS * PROMPT <= ROWS_MAX, "prompt batch exceeds row metadata");
     int h = MAX_STEPS * m->width;
+    if (h < MAX_SLOTS * PROMPT * DEC) h = MAX_SLOTS * PROMPT * DEC;
     WORK(m->x, h);
     WORK(m->z, h);
     WORK(m->u, 3 * h);
@@ -299,7 +303,6 @@ static int quiet_cut(const float *samples, int end, int window) {
  * that finishes takes the next chunk after its encoder pass. A chunk's text
  * and word times are built as run() builds them, then emitted in chunk
  * order as soon as all earlier chunks are complete. */
-enum { MAX_SLOTS = 64 };
 typedef struct {
     char *text;
     double start, end;

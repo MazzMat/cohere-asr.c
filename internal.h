@@ -12,6 +12,7 @@ enum {
     KV = 512,
     LIMIT = 512,
     PROMPT = 6,
+    MAX_SLOTS = 64,
     MAX_FRAMES = 3500,
     MAX_STEPS = (MAX_FRAMES + 7) / 8,
     BANDS = 128,

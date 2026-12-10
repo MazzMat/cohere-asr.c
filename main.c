@@ -170,7 +170,7 @@ int main(int argc, char **argv) {
             if (!(opts.search_sec > 0 && opts.search_sec <= 35)) goto bad;
         } else if (!strcmp(a, "-P")) {
             double n = numeric(argv[++i]);
-            if (n < 1 || n > 64 || n != (int)n) goto bad;
+            if (n < 1 || n > MAX_SLOTS || n != (int)n) goto bad;
             opts.parallel = (int)n;
         } else if (!strcmp(a, "-t")) {
             double n = numeric(argv[++i]);
