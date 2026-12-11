@@ -160,15 +160,16 @@ an error on exhaustion.
 
 Greedy decoding adds a bonus to the logit of each token that starts a term
 in the list, and twice the bonus to a token that continues a term already
-begun. A clear word is left alone and a doubtful one moves towards the list.
+begun. A token that does both gets the sum. At the default bonus a clear word
+is normally left alone and a doubtful one moves towards the list.
 `--hotwords` is enough for normal use. The optional `--boost X` changes the
 bonus from its default of 1 and has no effect without a list. Higher values
 correct a few more names but also insert wrong ones. Above 2 the decoder can
 repeat a name until it reaches the token limit, which fails the request.
 List a person in both orders if both are spoken. A list for the wrong
 subject slightly lowers accuracy. Terms are matched as written, including
-case, and should use composed characters (NFC). A list holds up to 4096
-tokens, roughly 600 names.
+case, and should use composed standard characters (NFKC). A list is UTF-8
+text of up to 4096 tokens, roughly 600 names.
 
 ### C library
 
@@ -216,8 +217,8 @@ Free returned strings and PCM with `free` and release the context with `cohere_f
   A single pass normalizes each self-attention head, applies rotary
   embeddings and writes decoder keys into the cache.
 * [hotwords.c](hotwords.c) tokenizes the preferred terms and finds, before
-  each token, which of them the text has begun. Only the affected logits are
-  sent to the device.
+  each token, which of them the text has begun. Only the index and bonus of
+  the affected logits are sent to the device.
 * [timing.c](timing.c) runs the auxiliary CTC and word-boundary heads,
   tokenizes the recognized text with a second BPE vocabulary, and uses
   dynamic programming to align words and refine boundaries on a 10 ms

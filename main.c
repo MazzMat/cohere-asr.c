@@ -122,8 +122,12 @@ static char *read_text(const char *path) {
     char *text = NULL;
     size_t cap = 0;
     FILE *f = fopen(path, "r");
-    if (!f || getdelim(&text, &cap, 0, f) < 0) {
-        fprintf(stderr, "Cannot read %s\n", path);
+    if (f && getdelim(&text, &cap, 0, f) < 0 && feof(f)) { /* an empty file */
+        free(text);
+        text = calloc(1, 1);
+    }
+    if (!f || !feof(f)) { /* a zero byte also stops before the end */
+        fprintf(stderr, "Cannot read %s as text\n", path);
         free(text);
         text = NULL;
     }
