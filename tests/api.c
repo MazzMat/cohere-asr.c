@@ -54,6 +54,17 @@ int main(int argc, char **argv) {
     char *file = cohere_transcribe(m, pcm, n, &opts, NULL);
     assert(file && !strcmp(file, result));
     free(file);
+    opts.hotwords = "affido\nestorsione";
+    opts.hotword_boost = -1;
+    assert(!cohere_transcribe(m, pcm, n, &opts, NULL));
+    opts.hotword_boost = 0;
+    file = cohere_transcribe(m, pcm, n, &opts, NULL);
+    assert(file && strstr(file, "estorsione"));
+    free(file);
+    opts.hotwords = NULL;
+    file = cohere_transcribe(m, pcm, n, &opts, NULL);
+    assert(file && !strcmp(file, result));
+    free(file);
     free(result);
     free(pcm);
     printf("%s %s: reader errors, callbacks and context reuse passed\n", cohere_backend(),
