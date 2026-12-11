@@ -102,7 +102,8 @@ int hotwords_init(cohere_ctx *m, const cohere_options *opts) {
         return 0;
     h->boost = opts->hotword_boost ? opts->hotword_boost : 1;
     if (encode_list(h, opts->hotwords)) return 1;
-    fprintf(stderr, "Hotwords exceed %d tokens, or %d bytes in one line\n", TERM_TOKENS, TERM - 1);
+    fprintf(stderr, "Hotwords exceed %d tokens (one extra per term) or %d bytes in one line\n",
+            TERM_TOKENS, TERM - 1);
     return 0;
 }
 /* Queue the bonuses for one row of logits, given the n tokens decoded so far. */

@@ -169,7 +169,7 @@ repeat a name until it reaches the token limit, which fails the request.
 List a person in both orders if both are spoken. A list for the wrong
 subject slightly lowers accuracy. Terms are matched as written, including
 case, and should use composed standard characters (NFKC). A list is UTF-8
-text of up to 4096 tokens, roughly 600 names.
+text of up to 4096 tokens, counting one extra per term: roughly 600 names.
 
 ### C library
 
